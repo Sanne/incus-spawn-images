@@ -2,7 +2,7 @@
 # Runs the isx-network-watchdog that configure-base.sh installs against stubbed
 # `ip`, `ping`, `logger` and `systemctl`, and checks when it restarts networkd.
 # Needs nothing but bash: no root, no container, no network. Where iproute2 is
-# installed, it also runs the watchdog once against the real `ip`.
+# installed, it also runs the watchdog against the real `ip`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,9 +28,20 @@ ln -s "$(command -v tr)" "$WORK/bin/tr"
 # format. Like iproute2, `to` with a bare address matches only that address, and a link
 # name limits it to that link (so a watchdog asking for eth0 alone sees what it would on
 # a real guest). Bash only, since awk is not on the PATH either.
+# `ip -o link show` prints lo, then each link named in $WORK/ip-links, one per line.
 cat > "$WORK/bin/ip" << STUB
 #!/bin/bash
 brief= to= dev=
+if [ "\$2" = link ]; then
+    echo "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT"
+    n=2
+    while read -r link; do
+        [ -n "\$link" ] || continue
+        echo "\$n: \$link@if12: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT"
+        n=\$((n + 1))
+    done < "$WORK/ip-links"
+    exit 0
+fi
 while [ \$# -gt 0 ]; do
     case "\$1" in
         -4|-o|addr|show) ;;
@@ -72,13 +83,18 @@ chmod +x "$WORK/bin/ip" "$WORK/bin/ping" "$WORK/bin/logger" "$WORK/bin/systemctl
 failures=0
 
 # check <name> <expected restarts: 0|1> <ip-addrs content> [network file content]
+# The guest's links besides lo are $LINKS, eth0 unless a check sets it.
+LINKS=eth0
+# A command the watchdog runs under, none unless a check sets it.
+RUN_IN=()
 check() {
     local name="$1" want="$2" addrs="$3" network="${4-$'[Network]\nAddress=10.100.229.2/24\nGateway=10.100.229.1'}"
     rm -f "$WORK/log"
     : > "$WORK/restarts"
     printf '%s\n' "$addrs" > "$WORK/ip-addrs"
+    printf '%s\n' "$LINKS" > "$WORK/ip-links"
     printf '%s\n' "$network" > "$WORK/10-eth0.network"
-    PATH="$WORK/bin" /bin/bash "$WORK/watchdog" 2> "$WORK/stderr" || true
+    PATH="$WORK/bin" "${RUN_IN[@]}" /bin/bash "$WORK/watchdog" 2> "$WORK/stderr" || true
     local got
     got=$(wc -l < "$WORK/restarts")
     if [ "$got" = "$want" ] && [ ! -s "$WORK/stderr" ]; then
@@ -105,6 +121,9 @@ else
     failures=$((failures + 1))
 fi
 check "no address at all" 1 ""
+# An airgapped branch of an instance keeps its source's static file and has no NIC.
+LINKS="" check "airgapped: no link but lo" 0 ""
+LINKS=enp5s0 check "VM: no address, a link besides lo" 1 ""
 check "address only a prefix of another" 1 "enp5s0 10.100.229.20/24"
 check "no static address configured" 0 "" $'[Network]\nDHCP=yes'
 check "multiple addresses: first Address= wins" 0 "eth0 10.100.229.2/24" $'[Network]\nAddress=10.100.229.2/24\nAddress=10.100.229.9/24\nGateway=10.100.229.1'
@@ -121,20 +140,39 @@ fi
 rm "$WORK/gateway-up"
 check "address held, gateway unreachable" 1 "enp5s0 10.100.229.2/24"
 
-# The stub's model of `to` is an assumption about iproute2. Anchor it: run the same
-# watchdog against the real `ip` and this machine's loopback, which holds 127.0.0.1/8
-# and no other 127.x address. Skipped where there is no `ip` (set REQUIRE_REAL_IP=1
-# to fail instead, as CI does).
-if real_ip=$(command -v ip); then
-    ln -sf "$real_ip" "$WORK/bin/ip"
+# The stub is an assumption about iproute2. Anchor it: run the same watchdog against the
+# real `ip`. Skipped where there is no `ip` or loopback is down (set REQUIRE_REAL_IP=1 to
+# fail instead, as CI does).
+real_ip=$(command -v ip || true)
+if [ -n "$real_ip" ] && [ -n "$("$real_ip" -4 -o addr show dev lo to 127.0.0.1)" ]; then
     touch "$WORK/gateway-up"
+    # `to`: this machine's loopback holds 127.0.0.1/8 and no other 127.x address. Only
+    # `addr` goes to the real ip: the links stay the stub's, so that a machine with no
+    # link but lo gets the same answers.
+    mv "$WORK/bin/ip" "$WORK/bin/ip-stub"
+    cat > "$WORK/bin/ip" << STUB
+#!/bin/bash
+[ "\$2" = link ] && exec "$WORK/bin/ip-stub" "\$@"
+exec "$real_ip" "\$@"
+STUB
+    chmod +x "$WORK/bin/ip"
     check "real ip: address held" 0 "" $'[Network]\nAddress=127.0.0.1/8\nGateway=127.0.0.1'
     check "real ip: address only in the held one's subnet" 1 "" $'[Network]\nAddress=127.0.0.2/8\nGateway=127.0.0.1'
+    # Links: a new network namespace has only lo. Skipped where the machine does not let
+    # an unprivileged user create one, in CI too.
+    if unshare -rn true 2>/dev/null; then
+        ln -sf "$real_ip" "$WORK/bin/ip"
+        RUN_IN=("$(command -v unshare)" -rn)
+        check "real ip: no link but lo" 0 ""
+        RUN_IN=()
+    else
+        echo "skip real ip: no link but lo: cannot create a network namespace"
+    fi
 elif [ "${REQUIRE_REAL_IP:-}" = 1 ]; then
-    echo "FAIL real ip: no ip on PATH"
+    echo "FAIL real ip: no ip on PATH, or loopback is down"
     failures=$((failures + 1))
 else
-    echo "skip real ip: no ip on PATH"
+    echo "skip real ip: no ip on PATH, or loopback is down"
 fi
 
 [ "$failures" -eq 0 ] || { echo "$failures check(s) failed"; exit 1; }
