@@ -185,8 +185,12 @@ ESP_FILES=$(mdir -i "${ESP}" -/ -b ::/ | tr '\n' ' ')
 
 # ---- Package as an Incus VM tarball ----
 
-echo "Compressing disk image..."
-qemu-img convert -f raw -O qcow2 -c "${DISK}" "${STAGING}/rootfs.img"
+echo "Converting disk image to qcow2..."
+# Leave qcow2 clusters uncompressed: tar -cJf compresses the whole tarball with
+# xz right below. Pre-compressing 64 KiB clusters with zlib (-c) defeats xz's
+# cross-cluster dictionary (adding ~50-65% to the .tar.xz size) and slows down
+# qcow2-to-raw conversion when Incus unpacks the image.
+qemu-img convert -f raw -O qcow2 "${DISK}" "${STAGING}/rootfs.img"
 rm -f "${DISK}"
 
 cat > "${STAGING}/metadata.yaml" << EOF
